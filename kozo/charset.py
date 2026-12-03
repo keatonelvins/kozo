@@ -15,7 +15,7 @@ CHARACTERS = (
     (0x20AC, 0x2122, 0x2212, 0x2248, 0x2260, 0x2264, 0x2265),  # € ™ − ≈ ≠ ≤ ≥
     range(0x2190, 0x219A),  # ← ↑ → ↓ ↔ ↕ ↖ ↗ ↘ ↙
 )
-SMALL_FIGURES = (0x00B2, 0x00B3, 0x00B9, 0x00BC, 0x00BD, 0x00BE)  # ² ³ ¹ ¼ ½ ¾, left out
+EXCLUDED = (0x00AD, 0x00B2, 0x00B3, 0x00B9, 0x00BC, 0x00BD, 0x00BE)  # soft hyphen and small figures, left out
 
 # Characters Paper Mono lacks, and the glyph each is typed with, so no line leaves the grid.
 STAND_INS = {
@@ -27,14 +27,48 @@ FEATURES = ("ccmp", "locl")  # accents that compose, and the forms a language as
 
 
 def keeps_codepoint(code: int) -> bool:
-    if code in SMALL_FIGURES:
+    if code in EXCLUDED:
         return False
     return any(code in characters for characters in (*CHARACTERS, *STAND_INS.values()))
 
 
+def _feature_glyphs(feature_text: str, glyph_names: set[str]) -> set[str]:
+    """Glyph names referenced inside the kept feature blocks."""
+    doc = Parser(StringIO(feature_text), glyphNames=glyph_names).parse()
+    found: set[str] = set()
+
+    def walk(node) -> None:
+        if isinstance(node, str):
+            found.add(node)
+        elif isinstance(node, ast.GlyphName):
+            found.add(node.glyph)
+        elif isinstance(node, (ast.GlyphClass, ast.GlyphClassDefinition)):
+            found.update(node.glyphSet())
+        elif hasattr(node, "statements"):
+            for child in node.statements:
+                walk(child)
+        else:
+            for attr in ("glyph", "glyphs", "replacement", "replacements", "prefix", "suffix", "markFilteringSet"):
+                val = getattr(node, attr, None)
+                if isinstance(val, list):
+                    for item in val:
+                        walk(item)
+                elif val is not None:
+                    walk(val)
+
+    for statement in doc.statements:
+        if isinstance(statement, ast.FeatureBlock) and statement.name in FEATURES:
+            walk(statement)
+    return found & glyph_names
+
+
 def kept_glyphs(font) -> set[str]:
-    """The glyphs Kozo types, the unencoded ones (alternates and parts) and the parts its composites need."""
-    kept = {glyph.name for glyph in font if not glyph.unicodes or any(map(keeps_codepoint, glyph.unicodes))}
+    """The glyphs Kozo types, those its kept features reach, and the parts its composites need."""
+    names = set(font.keys())
+    kept = {".notdef"} & names
+    kept |= {glyph.name for glyph in font if any(map(keeps_codepoint, glyph.unicodes))}
+    if font.features.text:
+        kept |= _feature_glyphs(font.features.text, names)
     parts = set(kept)
     while parts := {component.baseGlyph for name in parts for component in font[name].components} - kept:
         kept |= parts
@@ -47,12 +81,34 @@ def add_stand_ins(font) -> None:
         font[name].unicodes = [*font[name].unicodes, *codes]
 
 
-def prune_features(feature_text: str, glyph_names) -> str:
-    """Paper Mono's feature code, without the features that are not in `FEATURES`."""
-    doc = Parser(StringIO(feature_text), glyphNames=set(glyph_names)).parse()
-    doc.statements = [
-        statement
-        for statement in doc.statements
-        if not isinstance(statement, ast.FeatureBlock) or statement.name in FEATURES
-    ]
+def prune_features(feature_text: str, all_glyphs, kept: set[str]) -> str:
+    """Paper Mono's feature code, without features not in `FEATURES` and with classes filtered to `kept`."""
+    doc = Parser(StringIO(feature_text), glyphNames=set(all_glyphs)).parse()
+    used_classes: set[str] = set()
+    kept_blocks = []
+    for statement in doc.statements:
+        if isinstance(statement, ast.FeatureBlock):
+            if statement.name not in FEATURES:
+                continue
+            kept_blocks.append(statement)
+            for child in statement.statements:
+                for sub in getattr(child, "statements", (child,)):
+                    for attr in ("glyphs", "replacement", "prefix", "suffix", "markFilteringSet"):
+                        val = getattr(sub, attr, None)
+                        items = val if isinstance(val, list) else [val]
+                        for item in items:
+                            if isinstance(item, ast.GlyphClassName):
+                                used_classes.add(item.glyphclass.name)
+    out = []
+    for statement in doc.statements:
+        if isinstance(statement, ast.FeatureBlock):
+            if statement in kept_blocks:
+                out.append(statement)
+        elif isinstance(statement, ast.GlyphClassDefinition):
+            if statement.name in used_classes:
+                statement.glyphs = ast.GlyphClass([g for g in statement.glyphSet() if g in kept])
+                out.append(statement)
+        else:
+            out.append(statement)
+    doc.statements = out
     return doc.asFea()

@@ -12,5 +12,5 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.3.3
       - run: uv run --locked pytest
-      - run: uv run kozo --out build
+      - run: uv run --locked kozo --out build
       - run: diff -r build fonts  # the committed fonts are what the code builds

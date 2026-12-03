@@ -3,6 +3,7 @@ import io
 import math
 
 import pytest
+import uharfbuzz as hb
 from fontTools.ttLib import TTFont
 
 from kozo import build, config
@@ -279,10 +280,22 @@ def test_one_cell_per_character(built):
 
 def test_sits_on_the_grid(built):
     _, ttf = built
+    hhea, os2 = ttf["hhea"], ttf["OS/2"]
     assert ttf["head"].unitsPerEm == 1000
-    assert ttf["OS/2"].sxHeight == config.X_HEIGHT
+    assert os2.sxHeight == config.X_HEIGHT
     assert ttf["glyf"]["x"].yMax == config.X_HEIGHT
     assert ttf["glyf"]["x"].yMin == 0
+    assert (hhea.ascent, hhea.descent, hhea.lineGap) == (950, -250, 0)
+    assert (os2.sTypoAscender, os2.sTypoDescender, os2.sTypoLineGap) == (950, -250, 0)
+    assert os2.fsSelection & (1 << 7)
+
+
+def test_windows_clips_no_glyph(built):
+    _, ttf = built
+    drawn = [ttf["glyf"][name] for name in ttf.getGlyphOrder() if ttf["glyf"][name].numberOfContours]
+    assert max(glyph.yMax for glyph in drawn) < ttf["OS/2"].usWinAscent
+    assert min(glyph.yMin for glyph in drawn) > -ttf["OS/2"].usWinDescent
+    assert min(glyph.yMin for glyph in drawn) >= ttf["hhea"].descent
 
 
 def test_no_point_sits_on_its_neighbour(built):
@@ -329,7 +342,7 @@ def test_has_every_character_it_promises(built):
     }
     assert not {chr(code) for code in promised - set(cmap)}
     assert not {chr(code) for code in range(0x21, 0x7F) if code not in cmap}
-    assert 0x2010 in cmap and 0x00B2 not in cmap  # a stand-in is typed, a small figure is not
+    assert 0x2010 in cmap and 0x00B2 not in cmap and 0x00AD not in cmap  # a stand-in is typed, a small figure or soft hyphen is not
 
 
 def test_no_code_apparatus(built):
@@ -339,6 +352,28 @@ def test_no_code_apparatus(built):
     assert not [code for code in ttf.getBestCmap() if 0x2500 <= code <= 0x259F]
     features = {record.FeatureTag for record in ttf["GSUB"].table.FeatureList.FeatureRecord}
     assert features == set(FEATURES)
+
+
+def test_shapes_ccmp_and_locl(built):
+    _, ttf = built
+    data = io.BytesIO()
+    ttf.save(data)
+    font = hb.Font(hb.Face(data.getvalue()))
+    order = ttf.getGlyphOrder()
+
+    def shape(text: str, language: str | None = None) -> list[str]:
+        buf = hb.Buffer()
+        buf.add_str(text)
+        buf.guess_segment_properties()
+        if language:
+            buf.language = language
+        hb.shape(font, buf)
+        return [order[info.codepoint] for info in buf.glyph_infos]
+
+    # ccmp swaps i before a non-precomposed combining top accent to dotless i so the dot doesn't collide
+    assert shape("i\u030a")[0] == shape("\u0131")[0]
+    # locl Romanian maps S-cedilla to S-comma-accent
+    assert shape("\u015e", language="ro") == shape("\u0218")
 
 
 def test_names_its_style(built):

@@ -35,6 +35,17 @@ LICENSE = (
     "This license is available with a FAQ at: https://openfontlicense.org"
 )
 
+# Family-wide line metrics: 950 / -250 gives a 1.2 em line height and clears Medium's deepest marks (-246).
+VERTICAL = dict(
+    openTypeHheaAscender=950,
+    openTypeHheaDescender=-250,
+    openTypeHheaLineGap=0,
+    openTypeOS2TypoAscender=950,
+    openTypeOS2TypoDescender=-250,
+    openTypeOS2TypoLineGap=0,
+    openTypeOS2Selection=[7],  # USE_TYPO_METRICS
+)
+
 
 def _source() -> Path:
     """Paper Mono's Glyphs source at the pinned commit, downloaded on the first build."""
@@ -110,8 +121,9 @@ def letter(style: config.Style):
     font = paper_mono(style.paper_weight, style.level_weight)
     metrics = grid.measure(font)
     add_stand_ins(font)
-    kept = sorted(kept_glyphs(font))
-    font.features.text = prune_features(font.features.text, font.keys())
+    kept_set = kept_glyphs(font)
+    kept = sorted(kept_set)
+    font.features.text = prune_features(font.features.text, font.keys(), kept_set)
     for name in kept:
         remove_overlaps(font[name])
     metrics = grid.fit(font, kept, metrics)
@@ -154,13 +166,40 @@ def name(font, style: config.Style) -> None:
     info.openTypeNameLicense = LICENSE
     info.openTypeNameLicenseURL = "https://openfontlicense.org"
     info.openTypeOS2VendorID = "NONE"
+    for field, value in VERTICAL.items():
+        setattr(info, field, value)
+
+
+@functools.cache
+def win_metrics() -> tuple[int, int]:
+    """usWinAscent and usWinDescent: the family's real extents (+10), so Windows clips no mark or descender."""
+    top, bottom = VERTICAL["openTypeHheaAscender"], VERTICAL["openTypeHheaDescender"]
+    for style in config.STYLES:
+        font, kept = draw(style)
+        for glyph_name in kept:
+            if bounds := font[glyph_name].getBounds(font):
+                top, bottom = max(top, round(bounds.yMax) + 10), min(bottom, round(bounds.yMin) - 10)
+    return top, -bottom
 
 
 def compile_ttf(font, kept) -> TTFont:
     """Compile to TrueType, cut down to the characters among `kept` and what typing them needs."""
+    kept_set = set(kept)
     for glyph_name in kept:
         snap(font[glyph_name])
+    # Drop unused glyphs before compiling so ufo2ft only compiles Kozo's glyphs (~400 instead of Paper Mono's 818).
+    for glyph_name in [n for n in list(font.keys()) if n not in kept_set]:
+        del font[glyph_name]
+    if "public.glyphOrder" in font.lib:
+        font.lib["public.glyphOrder"] = [n for n in font.lib["public.glyphOrder"] if n in kept_set]
+    for group, members in list(font.groups.items()):
+        filtered = [m for m in members if m in kept_set]
+        if filtered:
+            font.groups[group] = filtered
+        else:
+            del font.groups[group]
     ttf = ufo2ft.compileTTF(font, removeOverlaps=False, dropImpliedOnCurves=True, flattenComponents=True)
+    ttf["OS/2"].usWinAscent, ttf["OS/2"].usWinDescent = win_metrics()
     options = subset.Options(
         name_IDs=["*"],
         glyph_names=True,
@@ -172,6 +211,8 @@ def compile_ttf(font, kept) -> TTFont:
     codes = [code for glyph_name in kept for code in font[glyph_name].unicodes if keeps_codepoint(code)]
     subsetter.populate(unicodes=codes)
     subsetter.subset(ttf)
+    if "meta" in ttf:
+        del ttf["meta"]
     # Unhinted: Windows smooths at every size and keeps thin strokes whole.
     ttf["gasp"] = gasp = newTable("gasp")
     gasp.gaspRange = {0xFFFF: 0x000F}
@@ -191,9 +232,10 @@ def build(style: config.Style, out: Path) -> None:
     name(font, style)
     ttf = compile_ttf(font, kept)
     out.mkdir(parents=True, exist_ok=True)
-    for flavor in (None, "woff2"):
-        ttf.flavor = flavor
-        ttf.save(out / f"{style.filename}.{flavor or 'ttf'}")
+    ttf.save(out / f"{style.filename}.ttf")
+    ttf["post"].formatType = 3.0
+    ttf.flavor = "woff2"
+    ttf.save(out / f"{style.filename}.woff2")
 
 
 def main() -> None:
